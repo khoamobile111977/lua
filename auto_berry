@@ -1,0 +1,1827 @@
+
+repeat task.wait() until game:IsLoaded()
+repeat task.wait() until game.Players and game.Players.LocalPlayer
+
+-- Clean up previous instance on re-execution / live_reload
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env._BerryFarmCleanup) == "function" then
+    pcall(env._BerryFarmCleanup)
+end
+
+-- ============================================================================
+-- Services
+-- ============================================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Remove any leftover GUI
+local oldGui = playerGui:FindFirstChild("BerryFarmGui")
+if oldGui then
+    oldGui:Destroy()
+end
+
+-- ============================================================================
+-- State & Persistent Config
+-- ============================================================================
+local isDestroyed = false
+local connections = {}
+local function track(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local CONFIG_FILE = "BerryFarm_Config.json"
+local VISITED_FILE = "BerryFarm_VisitedServers.json"
+
+local CONFIG_VERSION = 2
+
+local Config = {
+    ConfigVersion = CONFIG_VERSION,
+    AutoFarm = false,
+    AutoHop = true,
+    AutoChooseTeam = true,
+    PatrolIslands = false,      -- OFF by default: scan & hop fast instead of flying around empty islands
+    Team = (env and env.Team == "Marines") and "Marines" or "Pirates",
+    TweenSpeed = 350,           -- Optimal speed: 350 studs/s (smooth, no snap-back)
+    SafeWaterY = 35,            -- Minimum safe flight altitude above sea level
+    ArriveDistance = 6,         -- Studs considered arrived at berry
+    ClaimDebounce = 0.36,       -- ClaimBerry server debounce (0.3s)
+    HopDelay = 1.5,             -- Seconds to wait before hopping when 0 berries found
+    VisitedExpireSec = 900,     -- Avoid re-joining same server for 15 minutes
+    PanelX = 48,
+    PanelY = 68,
+    Minimized = false,
+}
+
+local PERSIST_KEYS = {
+    "ConfigVersion",
+    "AutoFarm",
+    "AutoHop",
+    "AutoChooseTeam",
+    "PatrolIslands",
+    "Team",
+    "TweenSpeed",
+    "PanelX",
+    "PanelY",
+    "Minimized",
+}
+
+local function loadConfig()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        return
+    end
+    local ok, raw = pcall(function()
+        if isfile(CONFIG_FILE) then
+            return readfile(CONFIG_FILE)
+        end
+        return nil
+    end)
+    if not ok or type(raw) ~= "string" or raw == "" then
+        return
+    end
+    local decOk, data = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not decOk or type(data) ~= "table" then
+        return
+    end
+    local isOldVersion = (tonumber(data.ConfigVersion) or 1) < CONFIG_VERSION
+    for _, key in ipairs(PERSIST_KEYS) do
+        if key ~= "ConfigVersion" and data[key] ~= nil and type(data[key]) == type(Config[key]) then
+            if isOldVersion and key == "PatrolIslands" then
+                -- Upgrade from v1: disable slow island patrol by default
+                Config.PatrolIslands = false
+            else
+                Config[key] = data[key]
+            end
+        end
+    end
+    Config.ConfigVersion = CONFIG_VERSION
+    -- Clamp loaded numeric values safely
+    Config.TweenSpeed = math.clamp(math.floor(Config.TweenSpeed), 175, 400)
+    if Config.Team ~= "Pirates" and Config.Team ~= "Marines" then
+        Config.Team = "Pirates"
+    end
+end
+
+local function saveConfig()
+    if type(writefile) ~= "function" then
+        return
+    end
+    local payload = {}
+    for _, key in ipairs(PERSIST_KEYS) do
+        payload[key] = Config[key]
+    end
+    pcall(function()
+        writefile(CONFIG_FILE, HttpService:JSONEncode(payload))
+    end)
+end
+
+-- Load saved config immediately before initializing UI & loops
+loadConfig()
+saveConfig()
+
+local TARGET_BERRIES = {
+    ["Pink Pig Berry"] = 15,
+    ["Red Cherry Berry"] = 15,
+    ["White Cloud Berry"] = 10,
+}
+
+local FALLBACK_BERRY_IDS = {
+    ["Pink Pig Berry"] = 576,
+    ["Red Cherry Berry"] = 557,
+    ["White Cloud Berry"] = 579,
+}
+
+local BerryCounts = {
+    ["Pink Pig Berry"] = 0,
+    ["Red Cherry Berry"] = 0,
+    ["White Cloud Berry"] = 0,
+}
+
+local Stats = {
+    Collected = 0,
+    InServer = 0,
+    LastBerry = "-",
+    Status = Config.AutoFarm and "Đang khởi động..." or "Sẵn sàng (OFF)",
+    StatusColor = Config.AutoFarm and Color3.fromRGB(56, 189, 248) or Color3.fromRGB(148, 163, 184),
+    CharState = "OK",
+}
+
+local refreshUIStatus = function() end
+local setAutoFarmVisual = function() end
+
+local function setStatus(text, color)
+    Stats.Status = text
+    if color then
+        Stats.StatusColor = color
+    end
+    refreshUIStatus()
+end
+
+-- ============================================================================
+-- Real-Time Berry Inventory Reader (ItemReplicationService)
+-- ============================================================================
+local ItemReplicationService = nil
+local BerryItemIds = nil -- [itemId] = berryName
+
+local function resolveBerryItemIds()
+    if BerryItemIds then
+        return BerryItemIds
+    end
+    local map = {}
+    local okId, ItemId = pcall(function()
+        return require(ReplicatedStorage:WaitForChild("Economy"):WaitForChild("ItemId"))
+    end)
+    for berryName, fallbackId in pairs(FALLBACK_BERRY_IDS) do
+        local resolvedId = fallbackId
+        if okId and ItemId and type(ItemId.getId) == "function" then
+            local ok, opt = pcall(function()
+                return ItemId.getId(berryName, "Material")
+            end)
+            if ok and opt and type(opt.unwrap) == "function" then
+                local okU, val = pcall(function() return opt:unwrap() end)
+                if okU and type(val) == "number" then
+                    resolvedId = val
+                end
+            end
+        end
+        map[resolvedId] = berryName
+    end
+    BerryItemIds = map
+    return map
+end
+
+local lastInvRefresh = 0
+local function refreshBerryInventory(force)
+    local now = os.clock()
+    if not force and (now - lastInvRefresh) < 1.0 then
+        return BerryCounts
+    end
+    lastInvRefresh = now
+
+    if not ItemReplicationService then
+        local ok, irs = pcall(function()
+            return require(ReplicatedStorage:WaitForChild("ItemReplicationService"))
+        end)
+        if ok and irs then
+            ItemReplicationService = irs
+        end
+    end
+
+    if not (ItemReplicationService and type(ItemReplicationService.GetItems) == "function") then
+        return BerryCounts
+    end
+
+    local ok, items = pcall(function()
+        return ItemReplicationService:GetItems()
+    end)
+    if not ok or type(items) ~= "table" then
+        return BerryCounts
+    end
+
+    local idMap = resolveBerryItemIds()
+    local nextCounts = {
+        ["Pink Pig Berry"] = 0,
+        ["Red Cherry Berry"] = 0,
+        ["White Cloud Berry"] = 0,
+    }
+
+    for _, entry in ipairs(items) do
+        if type(entry) == "table" and entry.Key == "Quantity" then
+            local bName = idMap[entry.ItemId]
+            if bName then
+                nextCounts[bName] = tonumber(entry.Value) or 0
+            end
+        end
+    end
+
+    BerryCounts = nextCounts
+    return BerryCounts
+end
+
+local function isBerryNeeded(berryName)
+    local goal = TARGET_BERRIES[berryName]
+    if not goal then
+        return false
+    end
+    return (BerryCounts[berryName] or 0) < goal
+end
+
+local function areAllTargetsMet()
+    for berryName, goal in pairs(TARGET_BERRIES) do
+        if (BerryCounts[berryName] or 0) < goal then
+            return false
+        end
+    end
+    return true
+end
+
+-- ============================================================================
+-- Blox Fruits Remotes
+-- ============================================================================
+local ServerBrowser = ReplicatedStorage:WaitForChild("__ServerBrowser")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local CommF_ = Remotes:WaitForChild("CommF_")
+
+local ClaimBerryRF = nil
+local function getClaimBerryRF()
+    if ClaimBerryRF then
+        return ClaimBerryRF
+    end
+    local ok, rf = pcall(function()
+        local net = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"))
+        return net:RemoteFunction("ClaimBerry")
+    end)
+    if ok and rf then
+        ClaimBerryRF = rf
+        return rf
+    end
+    local fallback = ReplicatedStorage:FindFirstChild("Modules")
+        and ReplicatedStorage.Modules:FindFirstChild("Net")
+        and ReplicatedStorage.Modules.Net:FindFirstChild("RF/ClaimBerry")
+    if fallback then
+        ClaimBerryRF = fallback
+    end
+    return ClaimBerryRF
+end
+
+local function getWaterTopY()
+    local map = workspace:FindFirstChild("Map")
+    local wb = map and map:FindFirstChild("WaterBase-Plane")
+    if wb and wb:IsA("BasePart") then
+        return wb.Position.Y + (wb.Size.Y * 0.5)
+    end
+    return 0
+end
+
+local function getSafeAltitude()
+    return math.max(Config.SafeWaterY, getWaterTopY() + 35)
+end
+
+-- ============================================================================
+-- Auto Choose Team
+-- ============================================================================
+local isChoosingTeam = false
+local function ensureTeamSelected(force)
+    if isDestroyed then
+        return false
+    end
+    if not force and not Config.AutoChooseTeam then
+        return player.Team ~= nil
+    end
+    if player.Team ~= nil then
+        return true
+    end
+    if isChoosingTeam then
+        return false
+    end
+
+    isChoosingTeam = true
+    setStatus("Đang chọn team: " .. Config.Team .. "...", Color3.fromRGB(245, 158, 11))
+
+    local ok = pcall(function()
+        CommF_:InvokeServer("SetTeam", Config.Team)
+    end)
+
+    if ok then
+        local deadline = os.clock() + 5
+        while not player.Team and os.clock() < deadline and not isDestroyed do
+            task.wait(0.1)
+        end
+    end
+
+    isChoosingTeam = false
+    if player.Team then
+        setStatus("Đã chọn team: " .. player.Team.Name, Color3.fromRGB(52, 211, 153))
+        task.wait(0.6)
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
+-- Character Safety Helpers (Death Wait & Auto-Unsit)
+-- ============================================================================
+local function getCharacterParts()
+    local char = player.Character
+    if not char or not char.Parent then
+        return nil, nil, nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    return char, hum, hrp
+end
+
+local function isCharacterAlive()
+    local char, hum, hrp = getCharacterParts()
+    if not (char and hum and hrp) then
+        return false
+    end
+    if hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+        return false
+    end
+    return true
+end
+
+local function waitForAliveCharacter(shouldCancel)
+    if isCharacterAlive() then
+        Stats.CharState = "OK"
+        return getCharacterParts()
+    end
+
+    Stats.CharState = "Chết"
+    setStatus("Chờ nhân vật hồi sinh...", Color3.fromRGB(248, 113, 113))
+
+    while not isDestroyed do
+        if shouldCancel and shouldCancel() then
+            return nil, nil, nil
+        end
+        if isCharacterAlive() then
+            task.wait(0.8)
+            if isCharacterAlive() then
+                Stats.CharState = "OK"
+                return getCharacterParts()
+            end
+        end
+        task.wait(0.25)
+    end
+
+    return nil, nil, nil
+end
+
+local function ensureNotSitting(hum, hrp)
+    if not (hum and hrp) then
+        return false
+    end
+    if hum.Sit or hum.SeatPart ~= nil then
+        Stats.CharState = "Thoát ghế"
+        refreshUIStatus()
+
+        hum.Sit = false
+        pcall(function()
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end)
+        pcall(function()
+            hrp.CFrame = hrp.CFrame + Vector3.new(0, 5, 0)
+            hrp.AssemblyLinearVelocity = Vector3.new(0, 20, 0)
+        end)
+
+        local deadline = os.clock() + 0.5
+        while (hum.Sit or hum.SeatPart ~= nil) and os.clock() < deadline do
+            hum.Sit = false
+            task.wait(0.05)
+        end
+
+        Stats.CharState = "OK"
+        refreshUIStatus()
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
+-- Optimized Heartbeat Tween System (Smooth, Anti-Drown, Anti-Sit, Death Wait)
+-- ============================================================================
+local isMoving = false
+local activeBodyVel = nil
+local noclipConn = nil
+local noclipEnabled = false
+
+local function setNoclip(enabled)
+    noclipEnabled = enabled
+    if enabled and not noclipConn then
+        noclipConn = RunService.Stepped:Connect(function()
+            if not noclipEnabled or isDestroyed then
+                return
+            end
+            local char = player.Character
+            if not char then
+                return
+            end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    part.CanCollide = false
+                end
+            end
+        end)
+    elseif not enabled and noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
+    end
+end
+
+local function attachVelocityLock(hrp)
+    if activeBodyVel and activeBodyVel.Parent == hrp then
+        activeBodyVel.Velocity = Vector3.zero
+        return activeBodyVel
+    end
+    if activeBodyVel then
+        pcall(function() activeBodyVel:Destroy() end)
+        activeBodyVel = nil
+    end
+    local existing = hrp:FindFirstChild("_BerryTweenLock")
+    if existing then
+        existing:Destroy()
+    end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "_BerryTweenLock"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.P = 1e5
+    bv.Parent = hrp
+    activeBodyVel = bv
+    return bv
+end
+
+local function stopMovement()
+    isMoving = false
+    if activeBodyVel then
+        pcall(function() activeBodyVel:Destroy() end)
+        activeBodyVel = nil
+    end
+    setNoclip(false)
+end
+
+local function TweenTo(targetCFrame, opts)
+    opts = opts or {}
+    local shouldCancel = opts.shouldCancel
+    local safeY = getSafeAltitude()
+    local targetPos = targetCFrame.Position
+    local clampedTargetY = math.max(targetPos.Y, 12)
+    local finalPos = Vector3.new(targetPos.X, clampedTargetY, targetPos.Z)
+    local arriveDist = opts.arriveDistance or Config.ArriveDistance
+
+    isMoving = true
+    local lastProgressTick = 0
+
+    while isMoving and not isDestroyed do
+        if shouldCancel and shouldCancel() then
+            stopMovement()
+            return false, "cancelled"
+        end
+
+        if not isCharacterAlive() then
+            stopMovement()
+            local c, h, r = waitForAliveCharacter(shouldCancel)
+            if not (c and h and r) then
+                return false, "cancelled"
+            end
+            isMoving = true
+        end
+
+        local char, hum, hrp = getCharacterParts()
+        if not (char and hum and hrp) then
+            task.wait(0.1)
+            continue
+        end
+
+        if hum.Sit or hum.SeatPart ~= nil then
+            ensureNotSitting(hum, hrp)
+        end
+
+        if hum:GetState() == Enum.HumanoidStateType.Swimming then
+            pcall(function()
+                hum:ChangeState(Enum.HumanoidStateType.Freefall)
+            end)
+        end
+
+        setNoclip(true)
+        attachVelocityLock(hrp)
+
+        local curPos = hrp.Position
+        local totalDist = (finalPos - curPos).Magnitude
+
+        if totalDist <= arriveDist then
+            if arriveDist <= 10 then
+                hrp.CFrame = CFrame.new(finalPos)
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            isMoving = false
+            if not opts.keepLock then
+                stopMovement()
+            end
+            return true, "arrived"
+        end
+
+        -- Shortest direct 3D path: fly straight to target while enforcing water clearance floor
+        local horizDist = Vector3.new(finalPos.X - curPos.X, 0, finalPos.Z - curPos.Z).Magnitude
+        local desiredGoal
+        if horizDist > 25 then
+            if curPos.Y < safeY - 2 then
+                -- Quick lift out of water danger zone first
+                desiredGoal = Vector3.new(curPos.X, safeY + 6, curPos.Z)
+            else
+                -- Direct straight-line 3D vector to berry (never dips below safeY)
+                desiredGoal = Vector3.new(finalPos.X, math.max(safeY, finalPos.Y), finalPos.Z)
+            end
+        else
+            desiredGoal = finalPos
+        end
+
+        local dt = RunService.Heartbeat:Wait()
+        dt = math.min(dt, 0.05)
+
+        if not hrp.Parent then
+            continue
+        end
+
+        local speed = opts.speed or Config.TweenSpeed
+        local stepVec = desiredGoal - hrp.Position
+        local stepDist = stepVec.Magnitude
+        local moveDist = math.min(stepDist, speed * dt)
+
+        if stepDist > 0.01 then
+            local nextPos = hrp.Position + (stepVec / stepDist) * moveDist
+            if horizDist > 28 and nextPos.Y < safeY then
+                nextPos = Vector3.new(nextPos.X, safeY, nextPos.Z)
+            end
+            hrp.CFrame = CFrame.new(nextPos)
+        end
+
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+
+        if opts.onProgress and (os.clock() - lastProgressTick >= 0.25) then
+            lastProgressTick = os.clock()
+            opts.onProgress(totalDist)
+        end
+    end
+
+    if not opts.keepLock then
+        stopMovement()
+    end
+    return false, "cancelled"
+end
+
+env.BerryTweenTo = TweenTo
+
+-- ============================================================================
+-- Two-Layer Berry Scanner & Persistent Cache (Survives Island Unloading!)
+-- ============================================================================
+local cachedBerries = {}   -- [bushName .. "|" .. slotKey] = entry
+local claimedKeys = {}     -- [key] = timestamp (prevents re-caching just-claimed slot)
+
+local function resolveBushCFrame(parent)
+    if not parent then
+        return nil
+    end
+    local attrCF = parent:GetAttribute("CFrame")
+    if typeof(attrCF) == "CFrame" then
+        return attrCF
+    end
+    if parent:IsA("Model") then
+        local ok, piv = pcall(function() return parent:GetPivot() end)
+        if ok and typeof(piv) == "CFrame" then
+            return piv
+        end
+    elseif parent:IsA("BasePart") then
+        return parent.CFrame
+    end
+    return nil
+end
+
+local function inspectBushIntoCache(bush)
+    if not bush or not bush.Parent then
+        return
+    end
+    local parent = bush.Parent
+    local bushName = parent.Name
+    local bushCF = resolveBushCFrame(parent)
+    if typeof(bushCF) ~= "CFrame" then
+        return
+    end
+
+    -- Check all active berry attributes on this bush
+    local activeSlots = {}
+    for attrKey, attrVal in pairs(bush:GetAttributes()) do
+        if type(attrVal) == "string" and attrVal ~= "" and attrKey:sub(1, 12) == "_BerryCFrame" then
+            local cacheKey = bushName .. "|" .. attrKey
+            activeSlots[cacheKey] = true
+            local recentClaim = claimedKeys[cacheKey]
+            if not recentClaim or (os.clock() - recentClaim) > 10 then
+                local relCF = parent:GetAttribute(attrKey)
+                local worldCF = (typeof(relCF) == "CFrame") and bushCF:ToWorldSpace(relCF) or bushCF
+                cachedBerries[cacheKey] = {
+                    cacheKey = cacheKey,
+                    bush = bush,
+                    parent = parent,
+                    bushName = bushName,
+                    slotKey = attrKey,
+                    berryName = attrVal,
+                    cframe = worldCF,
+                    position = worldCF.Position,
+                    lastSeen = os.clock(),
+                }
+            end
+        end
+    end
+
+    -- If this bush IS currently loaded, prune any cached slots on it that became empty
+    for cacheKey, entry in pairs(cachedBerries) do
+        if entry.bushName == bushName and not activeSlots[cacheKey] then
+            cachedBerries[cacheKey] = nil
+        end
+    end
+end
+
+-- Real-time listener: capture berries the instant any island streams in!
+track(CollectionService:GetInstanceAddedSignal("BerryBush"):Connect(function(bush)
+    task.defer(function()
+        if not isDestroyed then
+            inspectBushIntoCache(bush)
+        end
+    end)
+end))
+
+local function scanBerries()
+    refreshBerryInventory(false)
+
+    -- Scan all currently tagged BerryBushes (Workspace.Map + ReplicatedStorage.Unloaded)
+    for _, bush in ipairs(CollectionService:GetTagged("BerryBush")) do
+        inspectBushIntoCache(bush)
+    end
+    for _, bush in ipairs(CollectionService:GetTagged("BerryBushStreamed")) do
+        inspectBushIntoCache(bush)
+    end
+
+    -- Build active list from cache: ONLY include target berries that are still below quota
+    local list = {}
+    for cacheKey, entry in pairs(cachedBerries) do
+        if entry.bush and entry.bush.Parent then
+            local liveVal = entry.bush:GetAttribute(entry.slotKey)
+            if type(liveVal) ~= "string" or liveVal == "" then
+                cachedBerries[cacheKey] = nil
+                continue
+            end
+        end
+        if isBerryNeeded(entry.berryName) then
+            table.insert(list, entry)
+        end
+    end
+
+    Stats.InServer = #list
+    return list
+end
+
+local function isBerryStillAvailable(entry)
+    if not entry then
+        return false
+    end
+    if not isBerryNeeded(entry.berryName) then
+        return false
+    end
+    if not cachedBerries[entry.cacheKey] then
+        return false
+    end
+    if entry.bush and entry.bush.Parent then
+        local val = entry.bush:GetAttribute(entry.slotKey)
+        if type(val) ~= "string" or val == "" then
+            cachedBerries[entry.cacheKey] = nil
+            return false
+        end
+    end
+    return true
+end
+
+local function findNearestBerry()
+    local berries = scanBerries()
+    if #berries == 0 then
+        return nil
+    end
+
+    local _, _, hrp = getCharacterParts()
+    local refPos = hrp and hrp.Position or Vector3.zero
+
+    local nearest, nearestDist = nil, math.huge
+    for _, b in ipairs(berries) do
+        local d = (b.position - refPos).Magnitude
+        if d < nearestDist then
+            nearestDist = d
+            nearest = b
+        end
+    end
+    return nearest, nearestDist
+end
+
+local lastClaimTime = 0
+local function claimBerry(entry)
+    if not entry then
+        return false
+    end
+
+    -- Re-bind bush reference if island just streamed back in
+    if not (entry.bush and entry.bush.Parent) then
+        for _, b in ipairs(CollectionService:GetTagged("BerryBush")) do
+            if b.Parent and b.Parent.Name == entry.bushName then
+                entry.bush = b
+                entry.parent = b.Parent
+                break
+            end
+        end
+    end
+
+    if entry.bush and entry.bush.Parent then
+        local val = entry.bush:GetAttribute(entry.slotKey)
+        if type(val) ~= "string" or val == "" then
+            cachedBerries[entry.cacheKey] = nil
+            return false
+        end
+    end
+
+    local rf = getClaimBerryRF()
+    local successClaim = false
+
+    for _ = 1, 4 do
+        if isDestroyed or not Config.AutoFarm then
+            return false
+        end
+
+        local elapsed = os.clock() - lastClaimTime
+        if elapsed < Config.ClaimDebounce then
+            task.wait(Config.ClaimDebounce - elapsed)
+        end
+        lastClaimTime = os.clock()
+
+        local ok, res = pcall(function()
+            if rf then
+                return rf:InvokeServer(entry.bushName, entry.slotKey)
+            end
+            return false
+        end)
+
+        if ok and res then
+            successClaim = true
+        end
+
+        -- Secondary fallback: trigger ProximityPrompt if streamed nearby
+        if not successClaim and entry.bush and entry.bush.Parent and type(fireproximityprompt) == "function" then
+            for _, desc in ipairs(entry.bush:GetDescendants()) do
+                if desc:IsA("ProximityPrompt") and desc.Enabled then
+                    pcall(fireproximityprompt, desc)
+                end
+            end
+        end
+
+        task.wait(0.25)
+
+        if entry.bush and entry.bush.Parent then
+            local val = entry.bush:GetAttribute(entry.slotKey)
+            if type(val) ~= "string" or val == "" then
+                successClaim = true
+                break
+            end
+        elseif successClaim then
+            break
+        end
+    end
+
+    -- Remove from cache so we never get stuck on a dead/claimed slot
+    cachedBerries[entry.cacheKey] = nil
+    claimedKeys[entry.cacheKey] = os.clock()
+    return successClaim
+end
+
+-- ============================================================================
+-- Island Patrol List (Forces Unloaded Islands to Stream In!)
+-- ============================================================================
+local IGNORED_LOCATION_PATTERNS = {
+    "trial", "dimension", "clock", "temple of time", "observatory",
+    "cavern", "arena", "submerged", "sea$", "festive snow",
+    "beautiful pirate", "secret temple", "raids", "raid"
+}
+
+local function isPatrolableIsland(part)
+    if not part:IsA("BasePart") then
+        return false
+    end
+    local pos = part.Position
+    -- Ignore deep underground or sky-dimension zones
+    if pos.Y < -1200 or pos.Y > 3000 then
+        return false
+    end
+    if pos.Magnitude < 50 then
+        return false
+    end
+    local lower = part.Name:lower()
+    for _, pat in ipairs(IGNORED_LOCATION_PATTERNS) do
+        if lower:find(pat) then
+            return false
+        end
+    end
+    return true
+end
+
+local function buildIslandPatrolList()
+    local wo = workspace:FindFirstChild("_WorldOrigin")
+    local lf = wo and wo:FindFirstChild("Locations")
+    if not lf then
+        return {}
+    end
+
+    local raw = {}
+    for _, c in ipairs(lf:GetChildren()) do
+        if isPatrolableIsland(c) then
+            -- Deduplicate islands that are very close to each other (< 1200 studs)
+            local merged = false
+            for _, existing in ipairs(raw) do
+                if (Vector3.new(c.Position.X, 0, c.Position.Z) - Vector3.new(existing.pos.X, 0, existing.pos.Z)).Magnitude < 1200 then
+                    merged = true
+                    break
+                end
+            end
+            if not merged then
+                table.insert(raw, {
+                    name = c.Name,
+                    pos = Vector3.new(c.Position.X, math.max(c.Position.Y + 40, 140), c.Position.Z),
+                })
+            end
+        end
+    end
+
+    -- Greedy nearest-neighbor sort from current player position
+    local _, _, hrp = getCharacterParts()
+    local curPos = hrp and hrp.Position or Vector3.zero
+    local ordered = {}
+    while #raw > 0 do
+        local bestIdx, bestDist = 1, math.huge
+        for i, isl in ipairs(raw) do
+            local d = (isl.pos - curPos).Magnitude
+            if d < bestDist then
+                bestDist = d
+                bestIdx = i
+            end
+        end
+        local picked = table.remove(raw, bestIdx)
+        table.insert(ordered, picked)
+        curPos = picked.pos
+    end
+
+    return ordered
+end
+
+-- ============================================================================
+-- Visited Server Persistence & Smart Server Hopper
+-- ============================================================================
+local visitedServers = {}
+
+local function loadVisitedServers()
+    visitedServers = {}
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local ok, content = pcall(function()
+            if isfile(VISITED_FILE) then
+                return readfile(VISITED_FILE)
+            end
+            return nil
+        end)
+        if ok and type(content) == "string" and content ~= "" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(content)
+            end)
+            if decOk and type(data) == "table" then
+                local now = os.time()
+                for jobId, ts in pairs(data) do
+                    if type(ts) == "number" and (now - ts) < Config.VisitedExpireSec then
+                        visitedServers[jobId] = ts
+                    end
+                end
+            end
+        end
+    end
+    visitedServers[game.JobId] = os.time()
+end
+
+local function saveVisitedServers()
+    visitedServers[game.JobId] = os.time()
+    if type(writefile) == "function" then
+        pcall(function()
+            writefile(VISITED_FILE, HttpService:JSONEncode(visitedServers))
+        end)
+    end
+end
+
+loadVisitedServers()
+saveVisitedServers()
+
+local isHopping = false
+
+local function teleportViaServerBrowser(targetJobId)
+    local ok, err = pcall(function()
+        ServerBrowser:InvokeServer("teleport", targetJobId)
+    end)
+    if not ok then
+        warn("[BerryFarm] __ServerBrowser teleport failed:", err)
+        return false
+    end
+    return true
+end
+
+local function getServerBrowserCandidate()
+    local ok, list = pcall(function()
+        return ServerBrowser:InvokeServer("list")
+    end)
+    if not ok or type(list) ~= "table" then
+        return nil
+    end
+
+    local bestJobId, bestCount = nil, math.huge
+    for jobId, info in pairs(list) do
+        if type(jobId) == "string"
+            and jobId ~= game.JobId
+            and not visitedServers[jobId]
+            and type(info) == "table" then
+            local count = tonumber(info.Count) or 99
+            if count >= 1 and count < bestCount then
+                bestCount = count
+                bestJobId = jobId
+            end
+        end
+    end
+
+    if not bestJobId then
+        for jobId, info in pairs(list) do
+            if type(jobId) == "string" and jobId ~= game.JobId and type(info) == "table" then
+                local count = tonumber(info.Count) or 99
+                if count >= 1 and count < bestCount then
+                    bestCount = count
+                    bestJobId = jobId
+                end
+            end
+        end
+    end
+
+    return bestJobId, bestCount
+end
+
+local function hopServer()
+    if isHopping or isDestroyed then
+        return
+    end
+    isHopping = true
+    stopMovement()
+    saveConfig()
+    saveVisitedServers()
+
+    setStatus("Đang tìm server mới...", Color3.fromRGB(245, 158, 11))
+
+    task.spawn(function()
+        local cursor = ""
+        local candidates = {}
+        local attempts = 0
+        local maxAttempts = 4
+
+        repeat
+            attempts += 1
+            local url = "https://games.roblox.com/v1/games/"
+                .. tostring(game.PlaceId)
+                .. "/servers/Public?sortOrder=Asc&limit=100&cursor="
+                .. tostring(cursor)
+
+            local ok, res = pcall(function()
+                return HttpService:JSONDecode(game:HttpGet(url))
+            end)
+
+            if ok and type(res) == "table" and type(res.data) == "table" then
+                for _, srv in ipairs(res.data) do
+                    if type(srv) == "table"
+                        and srv.id
+                        and srv.id ~= game.JobId
+                        and not visitedServers[srv.id]
+                        and srv.playing
+                        and srv.maxPlayers
+                        and srv.playing >= 1
+                        and srv.playing < srv.maxPlayers then
+                        table.insert(candidates, srv)
+                    end
+                end
+                if #candidates >= 8 then
+                    break
+                end
+                cursor = res.nextPageCursor or ""
+            else
+                task.wait(0.8)
+            end
+        until cursor == "" or attempts >= maxAttempts
+
+        local targetJobId = nil
+        local targetPlayers = nil
+
+        if #candidates > 0 then
+            table.sort(candidates, function(a, b)
+                return (a.playing or 99) < (b.playing or 99)
+            end)
+            local pickIndex = math.min(#candidates, math.random(1, math.min(5, #candidates)))
+            local picked = candidates[pickIndex]
+            targetJobId = picked.id
+            targetPlayers = picked.playing
+        else
+            setStatus("API giới hạn → Fallback...", Color3.fromRGB(56, 189, 248))
+            targetJobId, targetPlayers = getServerBrowserCandidate()
+        end
+
+        if targetJobId then
+            visitedServers[targetJobId] = os.time()
+            saveVisitedServers()
+            setStatus("Đang Hop (" .. tostring(targetPlayers or "?") .. "p)...", Color3.fromRGB(52, 211, 153))
+            task.wait(0.35)
+            local tpOk = teleportViaServerBrowser(targetJobId)
+            if not tpOk then
+                setStatus("Hop lỗi, thử lại...", Color3.fromRGB(248, 113, 113))
+                task.wait(1.5)
+                isHopping = false
+            else
+                task.delay(8, function()
+                    if not isDestroyed and isHopping then
+                        isHopping = false
+                        setStatus("Hop timeout, thử lại...", Color3.fromRGB(248, 113, 113))
+                    end
+                end)
+            end
+        else
+            setStatus("Không tìm thấy server!", Color3.fromRGB(248, 113, 113))
+            task.wait(2)
+            isHopping = false
+        end
+    end)
+end
+
+track(TeleportService.TeleportInitFailed:Connect(function(_, tpResult, errMsg)
+    warn("[BerryFarm] TeleportInitFailed:", tostring(tpResult), errMsg)
+    isHopping = false
+    setStatus("Teleport lỗi, thử lại...", Color3.fromRGB(248, 113, 113))
+end))
+
+-- ============================================================================
+-- Background Auto Choose Team Watcher
+-- ============================================================================
+task.spawn(function()
+    while not isDestroyed do
+        if Config.AutoChooseTeam and player.Team == nil then
+            ensureTeamSelected(false)
+        end
+        task.wait(1.0)
+    end
+end)
+
+-- ============================================================================
+-- Main Auto Berry Farm Loop (Cache + Live Scan + Island Patrol + Auto Hop)
+-- ============================================================================
+task.spawn(function()
+    local patrolList = {}
+    local patrolIndex = 0
+    local serverPatrolled = false
+
+    while not isDestroyed do
+        if not Config.AutoFarm then
+            stopMovement()
+            scanBerries()
+            refreshUIStatus()
+            task.wait(0.5)
+            continue
+        end
+
+        if isHopping then
+            task.wait(0.4)
+            continue
+        end
+
+        if player.Team == nil then
+            ensureTeamSelected(true)
+            task.wait(0.5)
+            continue
+        end
+
+        if not isCharacterAlive() then
+            stopMovement()
+            waitForAliveCharacter(function() return not Config.AutoFarm or isDestroyed end)
+            continue
+        end
+
+        -- Check real inventory counts; auto-stop when Pink >= 15, Red >= 15, White >= 10
+        refreshBerryInventory(false)
+        if areAllTargetsMet() then
+            Config.AutoFarm = false
+            saveConfig()
+            stopMovement()
+            setAutoFarmVisual(false)
+            setStatus("ĐỦ MỤC TIÊU! Đã tự dừng", Color3.fromRGB(52, 211, 153))
+            task.wait(0.5)
+            continue
+        end
+
+        local target, dist = findNearestBerry()
+        refreshUIStatus()
+
+        if target then
+            setStatus(
+                string.format("Bay tới %s (%dm)", target.berryName, math.floor(dist or 0)),
+                Color3.fromRGB(56, 189, 248)
+            )
+
+            local destCF = CFrame.new(target.position + Vector3.new(0, 3, 0))
+            local arrived, reason = TweenTo(destCF, {
+                keepLock = true,
+                shouldCancel = function()
+                    return isDestroyed
+                        or not Config.AutoFarm
+                        or isHopping
+                        or not isBerryStillAvailable(target)
+                end,
+                onProgress = function(remDist)
+                    -- Keep scanning other bushes while flying so we cache any spotted berries
+                    scanBerries()
+                    setStatus(
+                        string.format("Bay tới %s (%dm)", target.berryName, math.floor(remDist)),
+                        Color3.fromRGB(56, 189, 248)
+                    )
+                end,
+            })
+
+            if arrived and Config.AutoFarm and not isDestroyed then
+                setStatus("Đang nhặt: " .. target.berryName, Color3.fromRGB(52, 211, 153))
+                local claimed = claimBerry(target)
+                if claimed then
+                    Stats.Collected += 1
+                    Stats.LastBerry = target.berryName
+                    task.wait(0.25)
+                    refreshBerryInventory(true)
+                    if areAllTargetsMet() then
+                        Config.AutoFarm = false
+                        saveConfig()
+                        stopMovement()
+                        setAutoFarmVisual(false)
+                        setStatus("ĐỦ MỤC TIÊU! Đã tự dừng", Color3.fromRGB(52, 211, 153))
+                    else
+                        setStatus("Đã nhặt: " .. target.berryName, Color3.fromRGB(52, 211, 153))
+                    end
+                end
+                task.wait(0.15)
+            elseif reason == "cancelled" and not isBerryStillAvailable(target) then
+                task.wait(0.05)
+            else
+                task.wait(0.2)
+            end
+        elseif Config.PatrolIslands and not serverPatrolled then
+            -- Patrol islands so unloaded islands stream in and reveal their BerryBushes
+            if #patrolList == 0 then
+                patrolList = buildIslandPatrolList()
+                patrolIndex = 0
+            end
+
+            patrolIndex += 1
+            if patrolIndex > #patrolList then
+                serverPatrolled = true
+            else
+                local island = patrolList[patrolIndex]
+                setStatus(
+                    string.format("Quét đảo %d/%d: %s", patrolIndex, #patrolList, island.name),
+                    Color3.fromRGB(192, 132, 252)
+                )
+
+                local lastScanTick = 0
+                TweenTo(CFrame.new(island.pos), {
+                    keepLock = true,
+                    arriveDistance = 1200, -- Streaming triggers from afar; no need to fly into island center
+                    shouldCancel = function()
+                        if isDestroyed or not Config.AutoFarm or not Config.PatrolIslands or isHopping then
+                            return true
+                        end
+                        if os.clock() - lastScanTick >= 0.15 then
+                            lastScanTick = os.clock()
+                            if #scanBerries() > 0 then
+                                return true -- Berry spotted! Abort patrol immediately
+                            end
+                        end
+                        return false
+                    end,
+                })
+
+                -- Pause briefly at island so newly streamed BerryBushes register
+                if Config.AutoFarm and not isDestroyed and #scanBerries() == 0 then
+                    task.wait(0.45)
+                    scanBerries()
+                end
+            end
+        else
+            stopMovement()
+            if Config.AutoHop then
+                setStatus("Hết Berry → Hop sau " .. tostring(Config.HopDelay) .. "s...", Color3.fromRGB(245, 158, 11))
+                local hopWaitEnd = os.clock() + Config.HopDelay
+                local foundNew = false
+                while os.clock() < hopWaitEnd and Config.AutoFarm and Config.AutoHop and not isDestroyed do
+                    if #scanBerries() > 0 then
+                        foundNew = true
+                        break
+                    end
+                    task.wait(0.25)
+                end
+                if not foundNew and Config.AutoFarm and Config.AutoHop and not isDestroyed then
+                    hopServer()
+                end
+            else
+                setStatus("Đã quét hết (Auto Hop OFF)", Color3.fromRGB(148, 163, 184))
+                task.wait(1.5)
+            end
+        end
+    end
+end)
+
+-- ============================================================================
+-- Modern Compact Toggle UI
+-- ============================================================================
+local THEME = {
+    Bg = Color3.fromRGB(13, 17, 24),
+    BgTop = Color3.fromRGB(20, 27, 39),
+    BgBottom = Color3.fromRGB(11, 14, 21),
+    Surface = Color3.fromRGB(23, 30, 43),
+    SurfaceHover = Color3.fromRGB(33, 42, 60),
+    Stroke = Color3.fromRGB(56, 72, 96),
+    Text = Color3.fromRGB(241, 245, 249),
+    TextMuted = Color3.fromRGB(148, 163, 184),
+    Accent = Color3.fromRGB(56, 189, 248),
+    Green = Color3.fromRGB(16, 185, 129),
+    GreenBright = Color3.fromRGB(52, 211, 153),
+    Amber = Color3.fromRGB(245, 158, 11),
+    Red = Color3.fromRGB(248, 113, 113),
+    Off = Color3.fromRGB(51, 65, 85),
+}
+
+local function addCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = parent
+    return c
+end
+
+local function addStroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color or THEME.Stroke
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0.45
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "BerryFarmGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 10
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+local PANEL_W = 248
+local PANEL_H = 348
+local HEADER_H = 34
+local isMinimized = Config.Minimized
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainPanel"
+mainFrame.Size = UDim2.fromOffset(PANEL_W, isMinimized and HEADER_H or PANEL_H)
+mainFrame.Position = UDim2.fromOffset(Config.PanelX, Config.PanelY)
+mainFrame.BackgroundColor3 = THEME.Bg
+mainFrame.BorderSizePixel = 0
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = gui
+addCorner(mainFrame, 10)
+addStroke(mainFrame, THEME.Stroke, 1.2, 0.35)
+
+local bgGrad = Instance.new("UIGradient")
+bgGrad.Color = ColorSequence.new(THEME.BgTop, THEME.BgBottom)
+bgGrad.Rotation = 90
+bgGrad.Parent = mainFrame
+
+-- Header
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, HEADER_H)
+header.BackgroundColor3 = Color3.fromRGB(18, 24, 36)
+header.BorderSizePixel = 0
+header.Parent = mainFrame
+addCorner(header, 10)
+
+local headerDivider = Instance.new("Frame")
+headerDivider.Size = UDim2.new(1, 0, 0, 1)
+headerDivider.Position = UDim2.new(0, 0, 1, -1)
+headerDivider.BackgroundColor3 = THEME.Stroke
+headerDivider.BackgroundTransparency = 0.55
+headerDivider.BorderSizePixel = 0
+headerDivider.Parent = header
+
+local statusDot = Instance.new("Frame")
+statusDot.Name = "StatusDot"
+statusDot.Size = UDim2.fromOffset(8, 8)
+statusDot.Position = UDim2.new(0, 11, 0.5, -4)
+statusDot.BackgroundColor3 = Config.AutoFarm and THEME.GreenBright or THEME.Off
+statusDot.BorderSizePixel = 0
+statusDot.Parent = header
+addCorner(statusDot, 4)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Name = "Title"
+titleLbl.Size = UDim2.new(1, -86, 1, 0)
+titleLbl.Position = UDim2.fromOffset(25, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "BERRY FARMER"
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 12
+titleLbl.TextColor3 = THEME.Text
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Name = "MinBtn"
+minBtn.Size = UDim2.fromOffset(24, 22)
+minBtn.Position = UDim2.new(1, -54, 0.5, -11)
+minBtn.BackgroundColor3 = THEME.Surface
+minBtn.Text = isMinimized and "+" or "–"
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 13
+minBtn.TextColor3 = THEME.TextMuted
+minBtn.AutoButtonColor = false
+minBtn.Parent = header
+addCorner(minBtn, 6)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "CloseBtn"
+closeBtn.Size = UDim2.fromOffset(24, 22)
+closeBtn.Position = UDim2.new(1, -28, 0.5, -11)
+closeBtn.BackgroundColor3 = THEME.Surface
+closeBtn.Text = "×"
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 14
+closeBtn.TextColor3 = THEME.Red
+closeBtn.AutoButtonColor = false
+closeBtn.Parent = header
+addCorner(closeBtn, 6)
+
+-- Body Container
+local body = Instance.new("Frame")
+body.Name = "Body"
+body.Size = UDim2.new(1, -16, 1, -(HEADER_H + 10))
+body.Position = UDim2.fromOffset(8, HEADER_H + 6)
+body.BackgroundTransparency = 1
+body.Parent = mainFrame
+
+local bodyLayout = Instance.new("UIListLayout")
+bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+bodyLayout.Padding = UDim.new(0, 7)
+bodyLayout.Parent = body
+
+local function createToggleRow(order, labelText, initialValue, onChanged)
+    local row = Instance.new("Frame")
+    row.Name = "Row_" .. tostring(order)
+    row.LayoutOrder = order
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundColor3 = THEME.Surface
+    row.BorderSizePixel = 0
+    row.Parent = body
+    addCorner(row, 8)
+    local rowStroke = addStroke(row, initialValue and THEME.Green or THEME.Stroke, 1, initialValue and 0.35 or 0.55)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = THEME.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local pill = Instance.new("TextButton")
+    pill.Name = "ToggleBtn"
+    pill.Size = UDim2.fromOffset(42, 20)
+    pill.Position = UDim2.new(1, -50, 0.5, -10)
+    pill.BackgroundColor3 = initialValue and THEME.Green or THEME.Off
+    pill.Text = ""
+    pill.AutoButtonColor = false
+    pill.Parent = row
+    addCorner(pill, 10)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.Position = initialValue and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+    knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    knob.BorderSizePixel = 0
+    knob.Parent = pill
+    addCorner(knob, 7)
+
+    local state = initialValue
+    local function setVisual(val)
+        state = val
+        local ti = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TweenService:Create(pill, ti, { BackgroundColor3 = val and THEME.Green or THEME.Off }):Play()
+        TweenService:Create(knob, ti, {
+            Position = val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+        }):Play()
+        rowStroke.Color = val and THEME.Green or THEME.Stroke
+        rowStroke.Transparency = val and 0.35 or 0.55
+    end
+
+    track(pill.MouseButton1Click:Connect(function()
+        setVisual(not state)
+        onChanged(state)
+        saveConfig()
+    end))
+
+    return setVisual
+end
+
+-- Row 1: Auto Farm Berry
+setAutoFarmVisual = createToggleRow(1, "Auto Nhặt Berry", Config.AutoFarm, function(val)
+    Config.AutoFarm = val
+    statusDot.BackgroundColor3 = val and THEME.GreenBright or THEME.Off
+    if val then
+        refreshBerryInventory(true)
+        if areAllTargetsMet() then
+            Config.AutoFarm = false
+            saveConfig()
+            setAutoFarmVisual(false)
+            setStatus("ĐỦ MỤC TIÊU! (P:15 R:15 W:10)", THEME.GreenBright)
+        else
+            setStatus("Đang quét Berry mục tiêu...", THEME.Accent)
+        end
+    else
+        stopMovement()
+        setStatus("Tạm dừng (OFF)", THEME.TextMuted)
+    end
+end)
+
+-- Row 2: Patrol Islands (stream unloaded islands)
+createToggleRow(2, "Quét Đảo Tìm Berry", Config.PatrolIslands, function(val)
+    Config.PatrolIslands = val
+    refreshUIStatus()
+end)
+
+-- Row 3: Auto Hop Server
+createToggleRow(3, "Auto Hop Server", Config.AutoHop, function(val)
+    Config.AutoHop = val
+    refreshUIStatus()
+end)
+
+-- Row 4: Auto Choose Team (Toggle + Pirates/Marines switch)
+local teamRow = Instance.new("Frame")
+teamRow.Name = "TeamRow"
+teamRow.LayoutOrder = 4
+teamRow.Size = UDim2.new(1, 0, 0, 32)
+teamRow.BackgroundColor3 = THEME.Surface
+teamRow.BorderSizePixel = 0
+teamRow.Parent = body
+addCorner(teamRow, 8)
+local teamStroke = addStroke(teamRow, Config.AutoChooseTeam and THEME.Green or THEME.Stroke, 1, Config.AutoChooseTeam and 0.35 or 0.55)
+
+local teamLbl = Instance.new("TextLabel")
+teamLbl.Size = UDim2.new(1, -126, 1, 0)
+teamLbl.Position = UDim2.fromOffset(10, 0)
+teamLbl.BackgroundTransparency = 1
+teamLbl.Text = "Auto Team"
+teamLbl.Font = Enum.Font.GothamMedium
+teamLbl.TextSize = 12
+teamLbl.TextColor3 = THEME.Text
+teamLbl.TextXAlignment = Enum.TextXAlignment.Left
+teamLbl.Parent = teamRow
+
+local teamSelectBtn = Instance.new("TextButton")
+teamSelectBtn.Name = "TeamSelectBtn"
+teamSelectBtn.Size = UDim2.fromOffset(62, 22)
+teamSelectBtn.Position = UDim2.new(1, -116, 0.5, -11)
+teamSelectBtn.BackgroundColor3 = THEME.SurfaceHover
+teamSelectBtn.Text = Config.Team
+teamSelectBtn.Font = Enum.Font.GothamBold
+teamSelectBtn.TextSize = 11
+teamSelectBtn.TextColor3 = THEME.Accent
+teamSelectBtn.AutoButtonColor = false
+teamSelectBtn.Parent = teamRow
+addCorner(teamSelectBtn, 6)
+
+local teamPill = Instance.new("TextButton")
+teamPill.Name = "TeamToggleBtn"
+teamPill.Size = UDim2.fromOffset(42, 20)
+teamPill.Position = UDim2.new(1, -50, 0.5, -10)
+teamPill.BackgroundColor3 = Config.AutoChooseTeam and THEME.Green or THEME.Off
+teamPill.Text = ""
+teamPill.AutoButtonColor = false
+teamPill.Parent = teamRow
+addCorner(teamPill, 10)
+
+local teamKnob = Instance.new("Frame")
+teamKnob.Size = UDim2.fromOffset(14, 14)
+teamKnob.Position = Config.AutoChooseTeam and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+teamKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+teamKnob.BorderSizePixel = 0
+teamKnob.Parent = teamPill
+addCorner(teamKnob, 7)
+
+track(teamSelectBtn.MouseButton1Click:Connect(function()
+    Config.Team = (Config.Team == "Pirates") and "Marines" or "Pirates"
+    teamSelectBtn.Text = Config.Team
+    saveConfig()
+    if player.Team == nil and Config.AutoChooseTeam then
+        task.spawn(ensureTeamSelected, true)
+    end
+end))
+
+track(teamPill.MouseButton1Click:Connect(function()
+    Config.AutoChooseTeam = not Config.AutoChooseTeam
+    local val = Config.AutoChooseTeam
+    local ti = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(teamPill, ti, { BackgroundColor3 = val and THEME.Green or THEME.Off }):Play()
+    TweenService:Create(teamKnob, ti, {
+        Position = val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+    }):Play()
+    teamStroke.Color = val and THEME.Green or THEME.Stroke
+    teamStroke.Transparency = val and 0.35 or 0.55
+    saveConfig()
+    if val and player.Team == nil then
+        task.spawn(ensureTeamSelected, true)
+    end
+end))
+
+-- Row 5: Tween Speed Stepper
+local speedRow = Instance.new("Frame")
+speedRow.Name = "SpeedRow"
+speedRow.LayoutOrder = 5
+speedRow.Size = UDim2.new(1, 0, 0, 32)
+speedRow.BackgroundColor3 = THEME.Surface
+speedRow.BorderSizePixel = 0
+speedRow.Parent = body
+addCorner(speedRow, 8)
+addStroke(speedRow, THEME.Stroke, 1, 0.55)
+
+local speedLbl = Instance.new("TextLabel")
+speedLbl.Size = UDim2.new(1, -108, 1, 0)
+speedLbl.Position = UDim2.fromOffset(10, 0)
+speedLbl.BackgroundTransparency = 1
+speedLbl.Text = "Tốc độ Tween"
+speedLbl.Font = Enum.Font.GothamMedium
+speedLbl.TextSize = 12
+speedLbl.TextColor3 = THEME.Text
+speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+speedLbl.Parent = speedRow
+
+local minusBtn = Instance.new("TextButton")
+minusBtn.Size = UDim2.fromOffset(22, 22)
+minusBtn.Position = UDim2.new(1, -96, 0.5, -11)
+minusBtn.BackgroundColor3 = THEME.SurfaceHover
+minusBtn.Text = "-"
+minusBtn.Font = Enum.Font.GothamBold
+minusBtn.TextSize = 13
+minusBtn.TextColor3 = THEME.Text
+minusBtn.AutoButtonColor = false
+minusBtn.Parent = speedRow
+addCorner(minusBtn, 6)
+
+local speedValLbl = Instance.new("TextLabel")
+speedValLbl.Name = "SpeedVal"
+speedValLbl.Size = UDim2.fromOffset(42, 22)
+speedValLbl.Position = UDim2.new(1, -72, 0.5, -11)
+speedValLbl.BackgroundTransparency = 1
+speedValLbl.Text = tostring(Config.TweenSpeed)
+speedValLbl.Font = Enum.Font.GothamBold
+speedValLbl.TextSize = 12
+speedValLbl.TextColor3 = THEME.Accent
+speedValLbl.Parent = speedRow
+
+local plusBtn = Instance.new("TextButton")
+plusBtn.Size = UDim2.fromOffset(22, 22)
+plusBtn.Position = UDim2.new(1, -28, 0.5, -11)
+plusBtn.BackgroundColor3 = THEME.SurfaceHover
+plusBtn.Text = "+"
+plusBtn.Font = Enum.Font.GothamBold
+plusBtn.TextSize = 13
+plusBtn.TextColor3 = THEME.Text
+plusBtn.AutoButtonColor = false
+plusBtn.Parent = speedRow
+addCorner(plusBtn, 6)
+
+track(minusBtn.MouseButton1Click:Connect(function()
+    Config.TweenSpeed = math.max(175, Config.TweenSpeed - 25)
+    speedValLbl.Text = tostring(Config.TweenSpeed)
+    saveConfig()
+end))
+
+track(plusBtn.MouseButton1Click:Connect(function()
+    Config.TweenSpeed = math.min(400, Config.TweenSpeed + 25)
+    speedValLbl.Text = tostring(Config.TweenSpeed)
+    saveConfig()
+end))
+
+-- Row 6: Manual Hop Now Button
+local hopBtn = Instance.new("TextButton")
+hopBtn.Name = "HopNowBtn"
+hopBtn.LayoutOrder = 6
+hopBtn.Size = UDim2.new(1, 0, 0, 30)
+hopBtn.BackgroundColor3 = Color3.fromRGB(28, 52, 84)
+hopBtn.Text = "Hop Server Ngay"
+hopBtn.Font = Enum.Font.GothamBold
+hopBtn.TextSize = 12
+hopBtn.TextColor3 = THEME.Text
+hopBtn.AutoButtonColor = false
+hopBtn.Parent = body
+addCorner(hopBtn, 8)
+addStroke(hopBtn, THEME.Accent, 1, 0.45)
+
+track(hopBtn.MouseButton1Click:Connect(function()
+    hopServer()
+end))
+
+-- Row 7: Live Stats, Quota Progress & Status Box
+local statsBox = Instance.new("Frame")
+statsBox.Name = "StatsBox"
+statsBox.LayoutOrder = 7
+statsBox.Size = UDim2.new(1, 0, 0, 68)
+statsBox.BackgroundColor3 = Color3.fromRGB(16, 21, 31)
+statsBox.BorderSizePixel = 0
+statsBox.Parent = body
+addCorner(statsBox, 8)
+addStroke(statsBox, THEME.Stroke, 1, 0.6)
+
+local quotaLbl = Instance.new("TextLabel")
+quotaLbl.Name = "QuotaLbl"
+quotaLbl.Size = UDim2.new(1, -14, 0, 18)
+quotaLbl.Position = UDim2.fromOffset(8, 4)
+quotaLbl.BackgroundTransparency = 1
+quotaLbl.Text = "P: 0/15  |  R: 0/15  |  W: 0/10"
+quotaLbl.Font = Enum.Font.GothamBold
+quotaLbl.TextSize = 11
+quotaLbl.TextColor3 = THEME.Accent
+quotaLbl.TextXAlignment = Enum.TextXAlignment.Left
+quotaLbl.Parent = statsBox
+
+local countsLbl = Instance.new("TextLabel")
+countsLbl.Name = "CountsLbl"
+countsLbl.Size = UDim2.new(1, -14, 0, 18)
+countsLbl.Position = UDim2.fromOffset(8, 24)
+countsLbl.BackgroundTransparency = 1
+countsLbl.Text = "Cần nhặt: 0  |  Phiên: 0  |  OK"
+countsLbl.Font = Enum.Font.GothamMedium
+countsLbl.TextSize = 11
+countsLbl.TextColor3 = THEME.TextMuted
+countsLbl.TextXAlignment = Enum.TextXAlignment.Left
+countsLbl.Parent = statsBox
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Name = "StatusLbl"
+statusLbl.Size = UDim2.new(1, -14, 0, 18)
+statusLbl.Position = UDim2.fromOffset(8, 44)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text = Stats.Status
+statusLbl.Font = Enum.Font.GothamBold
+statusLbl.TextSize = 11
+statusLbl.TextColor3 = Stats.StatusColor
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+statusLbl.Parent = statsBox
+
+refreshUIStatus = function()
+    if isDestroyed or not countsLbl.Parent then
+        return
+    end
+    local pCnt = BerryCounts["Pink Pig Berry"] or 0
+    local rCnt = BerryCounts["Red Cherry Berry"] or 0
+    local wCnt = BerryCounts["White Cloud Berry"] or 0
+    quotaLbl.Text = string.format(
+        "Pink: %d/15  •  Red: %d/15  •  White: %d/10",
+        pCnt, rCnt, wCnt
+    )
+    quotaLbl.TextColor3 = areAllTargetsMet() and THEME.GreenBright or THEME.Accent
+    countsLbl.Text = string.format(
+        "Mục tiêu: %d  |  Phiên: %d  |  %s",
+        Stats.InServer,
+        Stats.Collected,
+        Stats.CharState
+    )
+    statusLbl.Text = Stats.Status
+    statusLbl.TextColor3 = Stats.StatusColor
+    statusDot.BackgroundColor3 = Config.AutoFarm and THEME.GreenBright or THEME.Off
+end
+
+-- Minimize / Expand (persisted)
+track(minBtn.MouseButton1Click:Connect(function()
+    isMinimized = not isMinimized
+    Config.Minimized = isMinimized
+    saveConfig()
+    minBtn.Text = isMinimized and "+" or "–"
+    local targetH = isMinimized and HEADER_H or PANEL_H
+    TweenService:Create(
+        mainFrame,
+        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = UDim2.fromOffset(PANEL_W, targetH) }
+    ):Play()
+end))
+
+-- Dragging Header (persists final position)
+local dragging = false
+local dragStart, startPos
+track(header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = mainFrame.Position
+        local endConn
+        endConn = input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+                if endConn then endConn:Disconnect() end
+                Config.PanelX = math.floor(mainFrame.Position.X.Offset)
+                Config.PanelY = math.floor(mainFrame.Position.Y.Offset)
+                saveConfig()
+            end
+        end)
+    end
+end))
+
+track(UserInputService.InputChanged:Connect(function(input)
+    if not dragging then return end
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        local delta = input.Position - dragStart
+        mainFrame.Position = UDim2.fromOffset(
+            startPos.X.Offset + delta.X,
+            startPos.Y.Offset + delta.Y
+        )
+    end
+end))
+
+-- ============================================================================
+-- Cleanup / Teardown (Safe for live_reload & Close button)
+-- ============================================================================
+local function cleanup()
+    if isDestroyed then
+        return
+    end
+    isDestroyed = true
+    stopMovement()
+
+    for _, conn in ipairs(connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(connections)
+
+    if gui and gui.Parent then
+        pcall(function() gui:Destroy() end)
+    end
+end
+
+env._BerryFarmCleanup = cleanup
+
+track(closeBtn.MouseButton1Click:Connect(function()
+    cleanup()
+end))
+
+-- Initial inventory read, scan & UI sync
+refreshBerryInventory(true)
+scanBerries()
+refreshUIStatus()
