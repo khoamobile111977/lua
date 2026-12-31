@@ -178,9 +178,9 @@ local function detectCurrentSea()
     end
     -- Fallback by known Blox Fruits PlaceIds
     local pid = game.PlaceId
-    if pid == 2753915549 then
+    if pid == 2753915549 or pid == 85211729168715 then
         return "Sea1"
-    elseif pid == 4442272183 then
+    elseif pid == 4442272183 or pid == 79091703265657 then
         return "Sea2"
     elseif pid == 7449423635 or pid == 100117331123089 then
         return "Sea3"
@@ -214,6 +214,7 @@ local THEME = {
 
 local PANEL_W = 224
 local PANEL_H = 162
+local PANEL_H_TP = 330
 local HANDLE_W = 24
 local HANDLE_H = 68
 local EDGE_MARGIN = 10
@@ -226,8 +227,13 @@ local dockSide = "Left" -- "Left" or "Right"
 local dockY = 60
 local isExpanded = false
 local isPinned = false
+local isTpOpen = false
 local isDragging = false
 local leaveTimestamp = nil
+
+local function getCurrentPanelHeight()
+    return isTpOpen and PANEL_H_TP or PANEL_H
+end
 
 -- ============================================================================
 -- Helper UI Constructors
@@ -405,7 +411,7 @@ makeCorner(statusDot, 4)
 
 local placeBtn = Instance.new("TextButton")
 placeBtn.Name = "PlaceIdBtn"
-placeBtn.Size = UDim2.fromOffset(152, 22)
+placeBtn.Size = UDim2.fromOffset(138, 22)
 placeBtn.AnchorPoint = Vector2.new(0, 0.5)
 placeBtn.Position = UDim2.new(0, 11, 0.5, 0)
 placeBtn.BackgroundColor3 = Color3.fromRGB(14, 44, 70)
@@ -422,24 +428,24 @@ makeCorner(placeBtn, 6)
 local placeStroke = makeStroke(placeBtn, THEME.Cyan, 1, 0.25)
 addButtonHover(placeBtn, Color3.fromRGB(14, 44, 70), Color3.fromRGB(20, 62, 96), placeStroke, 0.25, 0.05)
 
--- Manual Map Sync Button
-local syncBtn = Instance.new("TextButton")
-syncBtn.Name = "SyncBtn"
-syncBtn.Size = UDim2.fromOffset(18, 18)
-syncBtn.AnchorPoint = Vector2.new(1, 0.5)
-syncBtn.Position = UDim2.new(1, -22, 0.5, 0)
-syncBtn.BackgroundColor3 = THEME.Surface
-syncBtn.BackgroundTransparency = 0.1
-syncBtn.BorderSizePixel = 0
-syncBtn.AutoButtonColor = false
-syncBtn.Text = "↻"
-syncBtn.TextColor3 = THEME.TextMuted
-syncBtn.TextSize = 11
-syncBtn.Font = Enum.Font.GothamBold
-syncBtn.ZIndex = 7
-syncBtn.Parent = header
-makeCorner(syncBtn, 5)
-local syncStroke = makeStroke(syncBtn, THEME.Stroke, 1, 0.45)
+-- Island TP Drawer Toggle Button
+local tpBtn = Instance.new("TextButton")
+tpBtn.Name = "TpToggleBtn"
+tpBtn.Size = UDim2.fromOffset(30, 18)
+tpBtn.AnchorPoint = Vector2.new(1, 0.5)
+tpBtn.Position = UDim2.new(1, -22, 0.5, 0)
+tpBtn.BackgroundColor3 = THEME.Surface
+tpBtn.BackgroundTransparency = 0.1
+tpBtn.BorderSizePixel = 0
+tpBtn.AutoButtonColor = false
+tpBtn.Text = "TP"
+tpBtn.TextColor3 = THEME.Cyan
+tpBtn.TextSize = 10
+tpBtn.Font = Enum.Font.GothamBold
+tpBtn.ZIndex = 7
+tpBtn.Parent = header
+makeCorner(tpBtn, 5)
+local tpStroke = makeStroke(tpBtn, THEME.Cyan, 1, 0.45)
 
 -- Pin Toggle Button
 local pinBtn = Instance.new("TextButton")
@@ -459,23 +465,6 @@ pinBtn.ZIndex = 7
 pinBtn.Parent = header
 makeCorner(pinBtn, 5)
 local pinStroke = makeStroke(pinBtn, THEME.Stroke, 1, 0.45)
-
-updateSyncVisual = function(state)
-    if isDestroyed then return end
-    if state == "done" then
-        syncBtn.TextColor3 = THEME.EmeraldBright
-        syncStroke.Color = THEME.Emerald
-        syncStroke.Transparency = 0.35
-    elseif state == "syncing" then
-        syncBtn.TextColor3 = THEME.Amber
-        syncStroke.Color = THEME.Amber
-        syncStroke.Transparency = 0.35
-    else
-        syncBtn.TextColor3 = THEME.TextMuted
-        syncStroke.Color = THEME.Stroke
-        syncStroke.Transparency = 0.45
-    end
-end
 
 -- ============================================================================
 -- Row 2: Job ID Input + Copy (auto-join on paste/Enter/FocusLost)
@@ -708,6 +697,91 @@ statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.ZIndex = 7
 statusLabel.Parent = footerRow
 
+-- ============================================================================
+-- Expandable Island TP Drawer (Hidden by default; toggled via TP button)
+-- ============================================================================
+local tpDrawer = Instance.new("Frame")
+tpDrawer.Name = "TpDrawer"
+tpDrawer.Size = UDim2.new(1, -16, 0, PANEL_H_TP - PANEL_H - 6)
+tpDrawer.Position = UDim2.fromOffset(8, PANEL_H)
+tpDrawer.BackgroundTransparency = 1
+tpDrawer.Visible = false
+tpDrawer.ZIndex = 6
+tpDrawer.Parent = mainFrame
+
+local tpDivider = Instance.new("Frame")
+tpDivider.Size = UDim2.new(1, 0, 0, 1)
+tpDivider.Position = UDim2.fromOffset(0, 0)
+tpDivider.BackgroundColor3 = THEME.Stroke
+tpDivider.BackgroundTransparency = 0.55
+tpDivider.BorderSizePixel = 0
+tpDivider.ZIndex = 6
+tpDivider.Parent = tpDrawer
+
+local tpHeaderRow = Instance.new("Frame")
+tpHeaderRow.Size = UDim2.new(1, 0, 0, 20)
+tpHeaderRow.Position = UDim2.fromOffset(0, 5)
+tpHeaderRow.BackgroundTransparency = 1
+tpHeaderRow.ZIndex = 6
+tpHeaderRow.Parent = tpDrawer
+
+local tpTitleLabel = Instance.new("TextLabel")
+tpTitleLabel.Name = "TpTitleLabel"
+tpTitleLabel.Size = UDim2.new(1, -54, 1, 0)
+tpTitleLabel.Position = UDim2.fromOffset(0, 0)
+tpTitleLabel.BackgroundTransparency = 1
+tpTitleLabel.Text = "Islands"
+tpTitleLabel.TextColor3 = THEME.TextMuted
+tpTitleLabel.TextSize = 10
+tpTitleLabel.Font = Enum.Font.GothamBold
+tpTitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+tpTitleLabel.ZIndex = 7
+tpTitleLabel.Parent = tpHeaderRow
+
+local stopTweenBtn = Instance.new("TextButton")
+stopTweenBtn.Name = "StopTweenBtn"
+stopTweenBtn.Size = UDim2.fromOffset(48, 18)
+stopTweenBtn.AnchorPoint = Vector2.new(1, 0.5)
+stopTweenBtn.Position = UDim2.new(1, 0, 0.5, 0)
+stopTweenBtn.BackgroundColor3 = Color3.fromRGB(72, 24, 30)
+stopTweenBtn.BackgroundTransparency = 0.1
+stopTweenBtn.BorderSizePixel = 0
+stopTweenBtn.AutoButtonColor = false
+stopTweenBtn.Text = "Stop"
+stopTweenBtn.TextColor3 = THEME.Danger
+stopTweenBtn.TextSize = 9
+stopTweenBtn.Font = Enum.Font.GothamBold
+stopTweenBtn.Visible = false
+stopTweenBtn.ZIndex = 7
+stopTweenBtn.Parent = tpHeaderRow
+makeCorner(stopTweenBtn, 5)
+local stopTweenStroke = makeStroke(stopTweenBtn, THEME.Danger, 1, 0.35)
+addButtonHover(stopTweenBtn, Color3.fromRGB(72, 24, 30), Color3.fromRGB(104, 32, 40), stopTweenStroke, 0.35, 0.1)
+
+local islandScroll = Instance.new("ScrollingFrame")
+islandScroll.Name = "IslandScroll"
+islandScroll.Size = UDim2.new(1, 0, 1, -29)
+islandScroll.Position = UDim2.fromOffset(0, 29)
+islandScroll.BackgroundTransparency = 1
+islandScroll.BorderSizePixel = 0
+islandScroll.ScrollBarThickness = 3
+islandScroll.ScrollBarImageColor3 = THEME.Cyan
+islandScroll.ScrollBarImageTransparency = 0.35
+islandScroll.CanvasSize = UDim2.fromOffset(0, 0)
+islandScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+islandScroll.ZIndex = 7
+islandScroll.Parent = tpDrawer
+
+local islandListLayout = Instance.new("UIListLayout")
+islandListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+islandListLayout.Padding = UDim.new(0, 4)
+islandListLayout.Parent = islandScroll
+
+local islandListPad = Instance.new("UIPadding")
+islandListPad.PaddingRight = UDim.new(0, 5)
+islandListPad.PaddingBottom = UDim.new(0, 2)
+islandListPad.Parent = islandScroll
+
 local function highlightActiveSea(seaKey)
     for key, item in pairs(seaButtons) do
         local active = (key == seaKey)
@@ -759,10 +833,13 @@ updatePlayerCount()
 track(Players.PlayerAdded:Connect(updatePlayerCount))
 track(Players.PlayerRemoving:Connect(updatePlayerCount))
 
+local populateIslandList = function() end
+
 task.spawn(function()
     currentSea = detectCurrentSea()
     if currentSea and not isDestroyed then
         highlightActiveSea(currentSea)
+        populateIslandList(currentSea)
     end
 end)
 
@@ -782,7 +859,7 @@ end
 local function clampDockY(y)
     local vp = getViewportSize()
     local minY = math.min(60, math.floor(getGuiInsetY()) + 2)
-    local maxY = math.max(minY, math.floor(vp.Y - PANEL_H - 8))
+    local maxY = math.max(minY, math.floor(vp.Y - getCurrentPanelHeight() - 8))
     return math.clamp(math.floor(y), minY, maxY)
 end
 
@@ -827,10 +904,15 @@ local function getTargetPositions()
     end
 end
 
+local setTpDrawerOpen = function() end
+
 local function setExpanded(state, instant)
     if isExpanded == state and not instant then return end
     isExpanded = state
     leaveTimestamp = nil
+    if not state and isTpOpen then
+        setTpDrawerOpen(false, instant)
+    end
     updateHandleAlignment()
 
     local pos = getTargetPositions()
@@ -1117,6 +1199,487 @@ local function hopToLowPlayerServer()
 end
 
 -- ============================================================================
+-- Island Tween System (Supports Sea 1, Sea 2, Sea 3)
+-- ============================================================================
+local ISLANDS_BY_SEA = {
+    Sea1 = {
+        { name = "Starter Pirate",      cf = CFrame.new(1124, 18, 1396) },
+        { name = "Starter Marine",      cf = CFrame.new(-2774, 57, 1935) },
+        { name = "Middle Town",         cf = CFrame.new(-657, 10, 1570) },
+        { name = "Jungle",              cf = CFrame.new(-1252, 19, 339) },
+        { name = "Pirate Village",      cf = CFrame.new(-1094, 25, 3881) },
+        { name = "Desert",              cf = CFrame.new(1016, 8, 4220) },
+        { name = "Frozen Village",      cf = CFrame.new(1153, 19, -1177) },
+        { name = "Marine Fortress",     cf = CFrame.new(-4844, 25, 4281) },
+        { name = "Skylands (Lower)",    cf = CFrame.new(-4851, 927, -1021) },
+        { name = "Skylands (Upper)",    cf = CFrame.new(-6139, 5549, 2103) },
+        { name = "Prison",              cf = CFrame.new(4871, 10, 750) },
+        { name = "Colosseum",           cf = CFrame.new(-1436, 34, -2703) },
+        { name = "Magma Village",       cf = CFrame.new(-5335, 15, 8293) },
+        { name = "Whirlpool (Fishman)", cf = CFrame.new(3931, 10, -1781) },
+        { name = "Underwater City",     cf = CFrame.new(61379, 15, 1221) },
+        { name = "Fountain City",       cf = CFrame.new(4946, 8, 3972) },
+        { name = "North Pole",          cf = CFrame.new(422, 19, -3346) },
+    },
+    Sea2 = {
+        { name = "Cafe",             cf = CFrame.new(-384, 77, 280) },
+        { name = "Kingdom of Rose",  cf = CFrame.new(-387, 123, 1243) },
+        { name = "Port (Dock)",      cf = CFrame.new(-14, 25, 2827) },
+        { name = "Swan Mansion",     cf = CFrame.new(-394, 370, 687) },
+        { name = "Factory",          cf = CFrame.new(430, 241, -434) },
+        { name = "Colosseum",        cf = CFrame.new(-1837, 75, 1360) },
+        { name = "Green Zone",       cf = CFrame.new(-2119, 66, -2695) },
+        { name = "Graveyard",        cf = CFrame.new(-5407, 32, -771) },
+        { name = "Dark Arena",       cf = CFrame.new(3807, 14, -3453) },
+        { name = "Snow Mountain",    cf = CFrame.new(449, 403, -5346) },
+        { name = "Hot & Cold (Fire)",cf = CFrame.new(-5779, 35, -5489) },
+        { name = "Hot & Cold (Ice)", cf = CFrame.new(-6112, 33, -5215) },
+        { name = "Cursed Ship",      cf = CFrame.new(826, 126, 32924) },
+        { name = "Ice Castle",       cf = CFrame.new(5663, 33, -6112) },
+        { name = "Forgotten Island", cf = CFrame.new(-3024, 241, -10197) },
+        { name = "North Pole",       cf = CFrame.new(-5478, 19, 1504) },
+    },
+    Sea3 = {
+        { name = "Port Town",         cf = CFrame.new(-335, 22, 5520) },
+        { name = "Hydra Island",      cf = CFrame.new(5339, 1012, 229) },
+        { name = "Hydra Arena",       cf = CFrame.new(3499, 66, 1719) },
+        { name = "Dragon Dojo",       cf = CFrame.new(5704, 1171, 937) },
+        { name = "Great Tree",        cf = CFrame.new(2193, 24, -6695) },
+        { name = "Castle on the Sea", cf = CFrame.new(-5015, 321, -3005) },
+        { name = "Mansion",           cf = CFrame.new(-12549, 344, -7488) },
+        { name = "Floating Turtle",   cf = CFrame.new(-11337, 336, -10364) },
+        { name = "Haunted Castle",    cf = CFrame.new(-9453, 144, 5529) },
+        { name = "Peanut Land",       cf = CFrame.new(-2054, 39, -10214) },
+        { name = "Ice Cream Land",    cf = CFrame.new(-879, 64, -10956) },
+        { name = "Cake Land",         cf = CFrame.new(-1921, 39, -11931) },
+        { name = "Chocolate Land",    cf = CFrame.new(157, 26, -12148) },
+        { name = "Candy Land",        cf = CFrame.new(-1075, 19, -14222) },
+        { name = "Tiki Outpost",      cf = CFrame.new(-16218, 15, 446) },
+        { name = "Submerged Island",  cf = CFrame.new(11235, -2192, 9956) },
+    },
+}
+
+local TWEEN_SPEED = 200 -- Verified infinite-distance zero-snapback speed (235+ exhausts server burst buffer at ~8.5s)
+local tweenSessionId = 0
+local isIslandTweening = false
+local activeIslandName = nil
+local activeBodyVel = nil
+local noclipConn = nil
+local islandRowItems = {}
+
+local function getWaterSafeY()
+    local map = workspace:FindFirstChild("Map")
+    local wb = map and map:FindFirstChild("WaterBase-Plane")
+    if wb and wb:IsA("BasePart") then
+        return math.max(35, wb.Position.Y + (wb.Size.Y * 0.5) + 35)
+    end
+    return 35
+end
+
+local function setTweenNoclip(enabled)
+    if enabled and not noclipConn then
+        noclipConn = RunService.Stepped:Connect(function()
+            if not isIslandTweening or isDestroyed then return end
+            local char = player.Character
+            if not char then return end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    part.CanCollide = false
+                end
+            end
+        end)
+    elseif not enabled and noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
+    end
+end
+
+local function attachTweenLock(hrp)
+    if activeBodyVel and activeBodyVel.Parent == hrp then
+        activeBodyVel.Velocity = Vector3.zero
+        return activeBodyVel
+    end
+    if activeBodyVel then
+        pcall(function() activeBodyVel:Destroy() end)
+        activeBodyVel = nil
+    end
+    local existing = hrp:FindFirstChild("_HopperTweenLock")
+    if existing then existing:Destroy() end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "_HopperTweenLock"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.P = 1e5
+    bv.Parent = hrp
+    activeBodyVel = bv
+    return bv
+end
+
+local function updateTpVisuals()
+    if isDestroyed then return end
+    stopTweenBtn.Visible = isIslandTweening
+
+    if isIslandTweening then
+        tpBtn.BackgroundColor3 = Color3.fromRGB(13, 88, 66)
+        tpBtn.TextColor3 = THEME.EmeraldBright
+        tpStroke.Color = THEME.EmeraldBright
+        tpStroke.Transparency = 0.05
+    elseif isTpOpen then
+        tpBtn.BackgroundColor3 = Color3.fromRGB(14, 54, 82)
+        tpBtn.TextColor3 = Color3.fromRGB(186, 230, 253)
+        tpStroke.Color = THEME.Cyan
+        tpStroke.Transparency = 0.05
+    else
+        tpBtn.BackgroundColor3 = THEME.Surface
+        tpBtn.TextColor3 = THEME.Cyan
+        tpStroke.Color = THEME.Cyan
+        tpStroke.Transparency = 0.45
+    end
+
+    for _, item in ipairs(islandRowItems) do
+        local isActive = isIslandTweening and (item.island.name == activeIslandName)
+        item.dot.BackgroundColor3 = isActive and THEME.EmeraldBright or THEME.Cyan
+        item.stroke.Color = isActive and THEME.EmeraldBright or THEME.Stroke
+        item.stroke.Transparency = isActive and 0.1 or 0.55
+        item.btn.BackgroundColor3 = isActive and Color3.fromRGB(13, 62, 52) or THEME.Surface
+        item.nameLbl.TextColor3 = isActive and THEME.EmeraldBright or THEME.Text
+    end
+end
+
+local function stopIslandTween(silent)
+    tweenSessionId = tweenSessionId + 1
+    local wasMoving = isIslandTweening
+    isIslandTweening = false
+    activeIslandName = nil
+    if activeBodyVel then
+        pcall(function() activeBodyVel:Destroy() end)
+        activeBodyVel = nil
+    end
+    setTweenNoclip(false)
+    updateTpVisuals()
+    if wasMoving and not silent and not isDestroyed then
+        updateStatus("Stopped", THEME.Amber, 1.5)
+    end
+end
+
+local function startIslandTween(island)
+    if not island or typeof(island.cf) ~= "CFrame" then return end
+
+    -- Clicking the already-active island toggles tween off
+    if isIslandTweening and activeIslandName == island.name then
+        stopIslandTween(false)
+        return
+    end
+
+    stopIslandTween(true)
+    tweenSessionId = tweenSessionId + 1
+    local mySession = tweenSessionId
+    isIslandTweening = true
+    activeIslandName = island.name
+    updateTpVisuals()
+    updateStatus("TP " .. island.name, THEME.Cyan)
+
+    task.spawn(function()
+        ensureTeamSelected()
+        if isDestroyed or tweenSessionId ~= mySession then return end
+
+        local targetPos = island.cf.Position
+        local isDeepSubmerged = (targetPos.Y < -50)
+        local finalPos = isDeepSubmerged and targetPos or Vector3.new(targetPos.X, math.max(targetPos.Y, 12), targetPos.Z)
+        local safeY = getWaterSafeY()
+        local lastStatusTick = 0
+
+        while not isDestroyed and isIslandTweening and tweenSessionId == mySession do
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+            if not (char and hum and hrp) or hum.Health <= 0 then
+                setTweenNoclip(false)
+                if activeBodyVel then
+                    pcall(function() activeBodyVel:Destroy() end)
+                    activeBodyVel = nil
+                end
+                updateStatus("Respawn...", THEME.Danger)
+                task.wait(0.3)
+                continue
+            end
+
+            if hum.Sit or hum.SeatPart ~= nil then
+                hum.Sit = false
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+                hrp.CFrame = hrp.CFrame + Vector3.new(0, 5, 0)
+            end
+
+            if hum:GetState() == Enum.HumanoidStateType.Swimming then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+            end
+
+            setTweenNoclip(true)
+            attachTweenLock(hrp)
+
+            local curPos = hrp.Position
+            local totalDist = (finalPos - curPos).Magnitude
+
+            if totalDist <= 10 then
+                hrp.CFrame = CFrame.new(finalPos)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                stopIslandTween(true)
+                updateStatus("Arrived!", THEME.EmeraldBright, 2)
+                return
+            end
+
+            local horizDist = Vector3.new(finalPos.X - curPos.X, 0, finalPos.Z - curPos.Z).Magnitude
+            local desiredGoal
+            if horizDist > 25 then
+                if curPos.Y < safeY - 2 and not isDeepSubmerged then
+                    desiredGoal = Vector3.new(curPos.X, safeY + 6, curPos.Z)
+                else
+                    local flightY = isDeepSubmerged and math.max(safeY, curPos.Y) or math.max(safeY, finalPos.Y)
+                    desiredGoal = Vector3.new(finalPos.X, flightY, finalPos.Z)
+                end
+            else
+                desiredGoal = finalPos
+            end
+
+            local dt = RunService.Heartbeat:Wait()
+            dt = math.min(dt, 0.05)
+            if not hrp.Parent or tweenSessionId ~= mySession then break end
+
+            local stepVec = desiredGoal - hrp.Position
+            local stepDist = stepVec.Magnitude
+            local moveDist = math.min(stepDist, TWEEN_SPEED * dt)
+
+            if stepDist > 0.01 then
+                local nextPos = hrp.Position + (stepVec / stepDist) * moveDist
+                if horizDist > 28 and not isDeepSubmerged and nextPos.Y < safeY then
+                    nextPos = Vector3.new(nextPos.X, safeY, nextPos.Z)
+                end
+                hrp.CFrame = CFrame.new(nextPos)
+            end
+
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+
+            local now = os.clock()
+            if now - lastStatusTick >= 0.2 then
+                lastStatusTick = now
+                updateStatus(string.format("%dm", math.floor(totalDist)), THEME.Cyan)
+            end
+        end
+
+        if tweenSessionId == mySession then
+            stopIslandTween(true)
+        end
+    end)
+end
+
+local function formatDistance(dist)
+    if dist >= 1000 then
+        return string.format("%.1fk", dist / 1000)
+    end
+    return string.format("%dm", math.floor(dist))
+end
+
+local function buildIslandListForSea(seaKey)
+    local list = {}
+    local curated = ISLANDS_BY_SEA[seaKey]
+    if curated then
+        for _, entry in ipairs(curated) do
+            table.insert(list, { name = entry.name, cf = entry.cf })
+        end
+    end
+
+    -- Enrich with any live PlayerSpawns not already covered (future-proof across updates)
+    local wo = workspace:FindFirstChild("_WorldOrigin")
+    local spawns = wo and wo:FindFirstChild("PlayerSpawns")
+    local folder = spawns and (spawns:FindFirstChild("Marines") or spawns:FindFirstChild("Pirates") or spawns:GetChildren()[1])
+    if folder then
+        for _, sp in ipairs(folder:GetChildren()) do
+            local pos = sp:IsA("BasePart") and sp.Position or (sp:IsA("Model") and sp:GetPivot().Position)
+            if pos then
+                local nearExisting = false
+                for _, item in ipairs(list) do
+                    if (item.cf.Position - pos).Magnitude < 650 then
+                        nearExisting = true
+                        break
+                    end
+                end
+                if not nearExisting then
+                    local cleanName = sp.Name:gsub("(%l)(%u)", "%1 %2")
+                    table.insert(list, { name = cleanName, cf = CFrame.new(pos + Vector3.new(0, 4, 0)) })
+                end
+            end
+        end
+    end
+
+    return list
+end
+
+populateIslandList = function(seaKey)
+    if isDestroyed then return end
+    for _, child in ipairs(islandScroll:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+    table.clear(islandRowItems)
+
+    local seaDisplay = (seaKey == "Sea1" and "Sea 1")
+        or (seaKey == "Sea2" and "Sea 2")
+        or (seaKey == "Sea3" and "Sea 3")
+        or "Current Sea"
+    tpTitleLabel.Text = "Islands · " .. seaDisplay
+
+    local islands = buildIslandListForSea(seaKey)
+    for idx, island in ipairs(islands) do
+        local row = Instance.new("TextButton")
+        row.Name = "Island_" .. tostring(idx)
+        row.LayoutOrder = idx
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.BackgroundColor3 = THEME.Surface
+        row.BackgroundTransparency = 0.08
+        row.BorderSizePixel = 0
+        row.AutoButtonColor = false
+        row.Text = ""
+        row.ZIndex = 8
+        row.Parent = islandScroll
+        makeCorner(row, 5)
+        local rowStroke = makeStroke(row, THEME.Stroke, 1, 0.55)
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(5, 5)
+        dot.AnchorPoint = Vector2.new(0, 0.5)
+        dot.Position = UDim2.new(0, 7, 0.5, 0)
+        dot.BackgroundColor3 = THEME.Cyan
+        dot.BorderSizePixel = 0
+        dot.ZIndex = 9
+        dot.Parent = row
+        makeCorner(dot, 3)
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1, -54, 1, 0)
+        nameLbl.Position = UDim2.fromOffset(17, 0)
+        nameLbl.BackgroundTransparency = 1
+        nameLbl.Text = island.name
+        nameLbl.TextColor3 = THEME.Text
+        nameLbl.TextSize = 10
+        nameLbl.Font = Enum.Font.GothamMedium
+        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        nameLbl.ZIndex = 9
+        nameLbl.Parent = row
+
+        local distLbl = Instance.new("TextLabel")
+        distLbl.Size = UDim2.fromOffset(34, 16)
+        distLbl.AnchorPoint = Vector2.new(1, 0.5)
+        distLbl.Position = UDim2.new(1, -6, 0.5, 0)
+        distLbl.BackgroundTransparency = 1
+        distLbl.Text = "--"
+        distLbl.TextColor3 = THEME.TextDim
+        distLbl.TextSize = 9
+        distLbl.Font = Enum.Font.Code
+        distLbl.TextXAlignment = Enum.TextXAlignment.Right
+        distLbl.ZIndex = 9
+        distLbl.Parent = row
+
+        track(row.MouseEnter:Connect(function()
+            if not (isIslandTweening and activeIslandName == island.name) then
+                tween(row, FAST_TWEEN, { BackgroundColor3 = THEME.SurfaceHover })
+                tween(rowStroke, FAST_TWEEN, { Transparency = 0.2 })
+            end
+        end))
+        track(row.MouseLeave:Connect(function()
+            if not (isIslandTweening and activeIslandName == island.name) then
+                tween(row, FAST_TWEEN, { BackgroundColor3 = THEME.Surface })
+                tween(rowStroke, FAST_TWEEN, { Transparency = 0.55 })
+            end
+        end))
+        track(row.MouseButton1Click:Connect(function()
+            startIslandTween(island)
+        end))
+
+        table.insert(islandRowItems, {
+            island = island,
+            btn = row,
+            stroke = rowStroke,
+            dot = dot,
+            nameLbl = nameLbl,
+            distLbl = distLbl,
+        })
+    end
+
+    updateTpVisuals()
+end
+
+local function refreshIslandDistances()
+    if not isTpOpen or isDestroyed then return end
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local pos = hrp.Position
+    for _, item in ipairs(islandRowItems) do
+        local d = (item.island.cf.Position - pos).Magnitude
+        item.distLbl.Text = formatDistance(d)
+    end
+end
+
+setTpDrawerOpen = function(open, instant)
+    if isTpOpen == open and not instant then return end
+    isTpOpen = open
+
+    if open and #islandRowItems == 0 then
+        populateIslandList(currentSea or detectCurrentSea())
+    end
+
+    local targetH = getCurrentPanelHeight()
+    local newY = clampDockY(dockY)
+    dockY = newY
+    local pos = getTargetPositions()
+
+    if open then
+        tpDrawer.Visible = true
+        refreshIslandDistances()
+    end
+
+    if instant then
+        mainFrame.Size = UDim2.fromOffset(PANEL_W, targetH)
+        if isExpanded then
+            mainFrame.Position = pos.panelExpanded
+        end
+        if not open then
+            tpDrawer.Visible = false
+        end
+    else
+        local info = open and SLIDE_IN or SLIDE_OUT
+        local anim = tween(mainFrame, info, {
+            Size = UDim2.fromOffset(PANEL_W, targetH),
+            Position = isExpanded and pos.panelExpanded or pos.panelCollapsed,
+        })
+        if not open then
+            anim.Completed:Once(function()
+                if not isTpOpen and not isDestroyed then
+                    tpDrawer.Visible = false
+                end
+            end)
+        end
+    end
+
+    updateTpVisuals()
+end
+
+-- Lightweight live distance refresh only while TP drawer is open
+task.spawn(function()
+    while not isDestroyed do
+        if isTpOpen and isExpanded then
+            refreshIslandDistances()
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- ============================================================================
 -- Bind Events
 -- ============================================================================
 track(TeleportService.TeleportInitFailed:Connect(function(_, teleportResult, errorMessage)
@@ -1125,10 +1688,12 @@ track(TeleportService.TeleportInitFailed:Connect(function(_, teleportResult, err
     isHopping = false
 end))
 
-track(syncBtn.MouseButton1Click:Connect(function()
-    isMappingComplete = false
-    mappingAttempts = 0
-    task.spawn(reportPlayerName)
+track(tpBtn.MouseButton1Click:Connect(function()
+    setTpDrawerOpen(not isTpOpen, false)
+end))
+
+track(stopTweenBtn.MouseButton1Click:Connect(function()
+    stopIslandTween(false)
 end))
 
 track(pinBtn.MouseButton1Click:Connect(function()
@@ -1181,6 +1746,7 @@ end
 -- Register clean teardown for re-executions
 env._ServerHopperCleanup = function()
     isDestroyed = true
+    stopIslandTween(true)
     for _, c in ipairs(connections) do
         pcall(function() c:Disconnect() end)
     end
